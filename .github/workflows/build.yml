@@ -1,0 +1,241 @@
+name: Build & Release N3_Analog_Studio v2.0
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-arm64-payload:
+    name: Compile ARM64 SDR, Display-RX & IMU-Bridge
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: true
+
+      - name: Clone AnalG3N
+        uses: actions/checkout@v4
+        with:
+          repository: 0x796935/AnalG3N
+          path: vendor_analg3n
+
+      - name: Clone OpenDJI
+        uses: actions/checkout@v4
+        with:
+          repository: LAP87/OpenDJI
+          path: vendor_opendji
+
+      - name: Clone OpenN3Display
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: nitinbngowda/OpenN3Display
+          path: vendor_openn3
+
+      - name: Build ARM64 Binaries & Sensor-Bridge
+        env:
+          NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          TOOLCHAIN: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          mkdir -p dist_payload/arm64
+          mkdir -p dist_payload/root_scripts
+
+          cp -r vendor_opendji/scripts/* dist_payload/root_scripts/ 2>/dev/null || true
+          cp -r vendor_analg3n/installer/* dist_payload/root_scripts/ 2>/dev/null || true
+
+          CC="$TOOLCHAIN/aarch64-linux-android28-clang"
+
+          cd vendor_analg3n
+          if [ -f "Makefile" ]; then
+            make NDK="$NDK_ROOT" TARGET=zv300 || true
+          fi
+          find . -name "*.so" -o -name "s2_sdr_daemon" -o -name "*.bin" | xargs -I {} cp {} $GITHUB_WORKSPACE/dist_payload/arm64/ 2>/dev/null || true
+
+          if [ ! -f "$GITHUB_WORKSPACE/dist_payload/arm64/libodji_loader.so" ] && [ -d "mods" ]; then
+            for src in mods/*.c; do
+              [ -e "$src" ] || continue
+              base=$(basename "$src" .c)
+              $CC -O2 -fPIC -shared "$src" -o "$GITHUB_WORKSPACE/dist_payload/arm64/lib${base}.so" -llog -ldl || true
+            done
+          fi
+
+          if [ ! -f "$GITHUB_WORKSPACE/dist_payload/arm64/s2_sdr_daemon" ] && [ -d "sdr" ]; then
+            $CC -O2 sdr/*.c -o "$GITHUB_WORKSPACE/dist_payload/arm64/s2_sdr_daemon" -lm -lpthread -llog 2>/dev/null || true
+          fi
+          cd $GITHUB_WORKSPACE
+
+          if [ -d "vendor_openn3" ]; then
+            cd vendor_openn3
+            find . -name "*.c" | grep -E "rx|receiver|client|display" | head -n 5 | xargs -r $CC -O2 -o $GITHUB_WORKSPACE/dist_payload/arm64/n3_display_rx -lm -lpthread -llog 2>/dev/null || true
+            find . -name "n3_display_rx" -o -name "*.so" | xargs -I {} cp {} $GITHUB_WORKSPACE/dist_payload/arm64/ 2>/dev/null || true
+            cd $GITHUB_WORKSPACE
+          fi
+
+          cat << 'EOF' > /tmp/n3_imu_bridge.c
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <linux/input.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <glob.h>
+
+          int main(int argc, char **argv) {
+              int port = (argc > 1) ? atoi(argv[1]) : 5577;
+              int srv = socket(AF_INET, SOCK_STREAM, 0);
+              int opt = 1;
+              setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+              struct sockaddr_in addr = {0};
+              addr.sin_family = AF_INET;
+              addr.sin_addr.s_addr = INADDR_ANY;
+              addr.sin_port = htons(port);
+              if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) return 1;
+              listen(srv, 1);
+
+              glob_t g;
+              int fds[16], nfds = 0;
+              if (glob("/dev/input/event*", 0, NULL, &g) == 0) {
+                  for (size_t i = 0; i < g.gl_pathc && nfds < 16; i++) {
+                      int fd = open(g.gl_pathv[i], O_RDONLY | O_NONBLOCK);
+                      if (fd >= 0) fds[nfds++] = fd;
+                  }
+                  globfree(&g);
+              }
+
+              while (1) {
+                  int cli = accept(srv, NULL, NULL);
+                  if (cli < 0) { usleep(50000); continue; }
+                  float yaw = 0.0f, pitch = 0.0f, roll = 0.0f;
+                  struct input_event ev;
+                  char buf[128];
+                  while (1) {
+                      for (int i = 0; i < nfds; i++) {
+                          while (read(fds[i], &ev, sizeof(ev)) == sizeof(ev)) {
+                              if (ev.type == EV_REL || ev.type == EV_ABS) {
+                                  if (ev.code == 0 || ev.code == ABS_RX) yaw += ev.value * 0.01f;
+                                  if (ev.code == 1 || ev.code == ABS_RY) pitch += ev.value * 0.01f;
+                                  if (ev.code == 2 || ev.code == ABS_RZ) roll += ev.value * 0.01f;
+                              }
+                          }
+                      }
+                      int len = snprintf(buf, sizeof(buf), "%.3f,%.3f,%.3f\n", yaw, pitch, roll);
+                      if (send(cli, buf, len, MSG_NOSIGNAL) <= 0) break;
+                      usleep(10000);
+                  }
+                  close(cli);
+              }
+              return 0;
+          }
+          EOF
+          $CC -O2 /tmp/n3_imu_bridge.c -o $GITHUB_WORKSPACE/dist_payload/arm64/n3_imu_bridge
+
+      - name: Upload ARM64 Payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-payload
+          path: dist_payload/
+
+  build-and-release-exe:
+    name: Build & Publish Windows All-in-One EXE
+    needs: build-arm64-payload
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download ARM64 Payload
+        uses: actions/download-artifact@v4
+        with:
+          name: arm64-payload
+          path: payload/
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Collect ADB, libusb, WinUSB, scrcpy-server & FFmpeg
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "bin" | Out-Null
+
+          $adbSearch = Get-ChildItem -Path "C:\" -Filter "adb.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($adbSearch) {
+            $adbDir = $adbSearch.DirectoryName
+            Copy-Item "$adbDir\adb.exe" -Destination "bin/" -Force
+            Copy-Item "$adbDir\AdbWinApi.dll" -Destination "bin/" -Force
+            Copy-Item "$adbDir\AdbWinUsbApi.dll" -Destination "bin/" -Force
+          }
+
+          $libusbSearch = Get-ChildItem -Path "$env:RUNNER_TOOL_CACHE" -Filter "libusb-1.0.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64|win64|amd64" } | Select-Object -First 1
+          if (-not $libusbSearch) {
+            $libusbSearch = Get-ChildItem -Path "C:\hostedtoolcache" -Filter "libusb-1.0.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($libusbSearch) {
+            Copy-Item $libusbSearch.FullName -Destination "bin/libusb-1.0.dll" -Force
+          }
+
+          try {
+            gh release download --repo pbatard/libwdi --pattern "*.exe" --dir "bin"
+            $wdiFile = Get-ChildItem "bin/*.exe" | Where-Object { $_.Name -ne "adb.exe" } | Select-Object -First 1
+            if ($wdiFile) { Rename-Item $wdiFile.FullName -NewName "wdi-simple.exe" -Force }
+          } catch { Write-Host "Optionales wdi-Asset uebersprungen" }
+
+          try {
+            gh release download --repo Genymobile/scrcpy --pattern "scrcpy-server-v*" --dir "bin"
+            $scrcpySrv = Get-ChildItem "bin/scrcpy-server*" | Select-Object -First 1
+            if ($scrcpySrv) { Rename-Item $scrcpySrv.FullName -NewName "scrcpy-server.jar" -Force }
+          } catch { Write-Host "scrcpy-server Download uebersprungen" }
+
+          try {
+            choco install ffmpeg -y --no-progress
+            $ffDir = Split-Path (Get-Command ffmpeg.exe).Source
+            Copy-Item "$ffDir\ffmpeg.exe" -Destination "bin/" -Force
+            if (Test-Path "$ffDir\ffplay.exe") { Copy-Item "$ffDir\ffplay.exe" -Destination "bin/" -Force }
+          } catch { Write-Host "FFmpeg Download uebersprungen" }
+
+          Get-ChildItem "bin/"
+
+      - name: Build N3_Analog_Studio.exe
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --uac-admin `
+            --name "N3_Analog_Studio" `
+            --add-data "bin;bin" `
+            --add-data "payload;payload" `
+            --hidden-import "usb" `
+            --hidden-import "usb.backend.libusb1" `
+            --hidden-import "mss" `
+            --hidden-import "cv2" `
+            main.py
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: N3 Analog Studio v2.0.${{ github.run_number }} (All-in-One Suite)
+          files: |
+            dist/N3_Analog_Studio.exe
+          draft: false
+          prerelease: false
