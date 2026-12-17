@@ -1,0 +1,9 @@
+pyinstaller
+pyusb
+libusb1
+customtkinter
+pillow
+psutil
+mss
+opencv-python-headless
+numpy
